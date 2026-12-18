@@ -2,6 +2,8 @@
 
 Статус: проектное решение для реализации, не описание уже развёрнутого стенда. Требования к поведению находятся на отдельных страницах [FR](Functional-Requirements) и [NFR](Nonfunctional-Requirements).
 
+> **Фактическое состояние на 18.12.2026.** Исходная архитектура v1.0 сохранена ниже как проектное решение. Реализованный прототип отличается каталогом на 12 карточек, PostgreSQL 15 вместо допустимой в v1.0 SQLite, отсутствием изменения политики в рантайме и наличием прямого эфира с автоматической архивацией. Подробности — в разделе [«Фактическая реализация»](#фактическая-реализация-на-18-декабря-2026-года) в конце страницы и в [эксплуатации и API](Operations-and-API).
+
 ## Компоненты и поток данных
 
 ```text
@@ -119,3 +121,51 @@ HPA регулирует число реплик workload; источник по
 Ошибки: `{ "code": "...", "message": "...", "request_id": "..." }`. В публичном ответе нет stack trace, адресов хранилища и секретов; полная причина доступна оператору. Статус ERROR не возвращается как успешная подготовка: prepare даёт 503 с error_code и status_url до операторского retry.
 
 Для static/dynamic режимов меняется только управление числом реплик. Жизненный цикл холодного хранения, код выдачи, фикстуры и ресурсные requests одинаковы. В static HPA отсутствует, replicas принадлежат операторской политике; в dynamic replicas после активации принадлежат HPA. Переход режима должен дождаться передачи владения.
+
+## Фактическая реализация на 18 декабря 2026 года
+
+### Компоненты стенда
+
+- **Кластер:** один узел k3d/k3s, namespace `archive`. Опорный профиль 4 vCPU / 8 GiB не проверялся; отчёты получены на ноутбуке Intel i5-13420H (12 логических CPU, ~16 ГБ RAM) с генератором нагрузки на том же хосте и HTTP через `kubectl port-forward`.
+- **`control`** — один экземпляр Go-сервиса (`deploy/control.yaml`, стратегия `Recreate`, образ `archive-control:demo`): HTTP API, статический веб-интерфейс, шлюз `/media/...` и `/posters/...`, lifecycle-контроллер, reconcile-цикл раз в секунду, генератор `/api/demo/load`, эндпоинты `/healthz`, `/readyz`, `/metrics`.
+- **PostgreSQL 15** (`deploy/core.yaml`, PVC `pgdata`): каталог записей, версии/состояние политики, операции прогрева/охлаждения, слоты активных записей. Встроенные миграции `migrations/*.sql` применяются при старте под транзакционной блокировкой. SQLite не используется.
+- **Origin** — PVC `origin` (1 GiB, `local-path`, RWO): три фикстуры `a`, `b`, `c` и каталоги автоматически сохранённых записей `replay-<16 hex>`. Хранит HLS-файлы, `registration.json`, постеры и суммы; доступен контроллеру и подам выдачи только на чтение.
+- **Поды выдачи `delivery-<id>`** — Deployment и Kubernetes Service с метками `app: delivery`, `video_id: <id>`. Контейнер копирует файлы записи из origin в `emptyDir` `/cache` и проверяет SHA-256 до readiness. Resources: requests 100m CPU / 32Mi, limits 1 CPU / 128Mi; readiness `/readyz` каждую 1 с, liveness `/healthz` каждые 5 с; `terminationGracePeriodSeconds: 30`.
+- **HPA** (`autoscaling/v2`, `minReplicas: 1`, `maxReplicas: 3`) создаётся для активной записи только в `dynamic`; использует Object-метрику Service `archive_segment_rps`, цель `AverageValue` 5 запросов/с на под в демо (стабилизация спада 20 с) или 6 запросов/с в V-10 (стабилизация 120 с). В `static` Deployment создаётся с `replicas: 3`, HPA отсутствует.
+- **Наблюдаемость:** Prometheus `v3.5.0` (`scrape_interval: 3s`, retention 12h, `emptyDir`) собирает `/metrics` control и подов выдачи; `prometheus-adapter v0.12.0` (`--metrics-relist-interval=10s`, `--metrics-max-age=1m`) публикует `archive_segment_rps = sum(rate(archive_segment_requests_total{service!="",namespace="archive"}[15s])) by (service)`. Сервис в метрике получается relabel-правилом из `video_id` как `delivery-<id>`.
+- **RBAC:** `control` — Role в `archive` на deployments, HPA, services и чтение pods; Prometheus — чтение pods/endpoints/services; адаптер — `system:auth-delegator` и чтение Service-метрик.
+- **Прямой эфир** — отдельный от Kubernetes медиатракт: синтетический генератор «Вектор» → FFmpeg → RTMP `127.0.0.1:11935/live` (или SRT `127.0.0.1:18890/UDP`) → MediaMTX `v1.22.1` → LL-HLS `http://127.0.0.1:18888/live/index.m3u8` → hls.js в браузере. Архивный HPA в этом пути не участвует. Отдельная проба WebRTC/WHEP использует временный второй процесс MediaMTX (WHEP `18889`, ICE UDP `18189`).
+- **Архивация эфира** — MediaMTX пишет fMP4 публикации пути `session`; Go-обработчик `sessiondemo` собирает HLS VOD (`index.m3u8`, `segNNN.ts`, постер) без перекодирования, проверяет файлы и регистрирует запись `replay-<16 hex>` через API. Идентификатор — первые 16 hex цифр SHA-256 исходного MP4. После регистрации запись в `COLD` и обслуживается обычным lifecycle.
+
+### Поток запроса архива
+
+```text
+Браузер / HLS-клиент
+  ├─ GET /api/videos, POST /api/videos/{id}/prepare, GET .../status ──> control (API + lifecycle)
+  │                                                                      ├─ PostgreSQL (каталог, операции, слоты)
+  │                                                                      └─ Kubernetes API: Deployment/Service delivery-<id>, HPA
+  └─ GET /media/{id}/{file} ──> control (gateway, проверка размера и SHA-256) ──> Service delivery-<id> ──> Ready-поды (emptyDir)
+
+Prometheus (3 с) ──> control /metrics (archive_segment_requests_total) + поды /metrics (delivery_bytes_total)
+        └──> prometheus-adapter (окно 15 с) ──> Custom Metrics API ──> HPA (archive_segment_rps)
+```
+
+### Отличия от проектного решения v1.0
+
+| Область | v1.0 | Фактически |
+| --- | --- | --- |
+| Каталог | До 3 записей | 12 карточек: 3 закреплены за `a`, `b`, `c`, 9 — за `replay-<16 hex>`; одновременно активны не более 3, суммарный предел реплик 9 |
+| Хранилище каталога | Допускалась SQLite | PostgreSQL 15 с миграциями |
+| Политика | `PUT /api/admin/policy` с атомарным применением | Только `GET /api/admin/policy`; `MODE`, `IDLE_SECONDS`, `HPA_RPS`, `HPA_WINDOW` задаются env при старте, смена режима — перезапуск control с перепрогревом активных записей |
+| Idle timeout | 180 с | 180 с по умолчанию и в V-10; в демо `IDLE_SECONDS=75` |
+| HPA | min/max 1/3, стабилизация 120 с | 1/3; демо: цель 5 запросов/с/под, окно 20 с; V-10: цель 6, окно 120 с |
+| Завершение пода | Drain до 20 с | Снятие readiness по SIGTERM, 5 с выдачи по старому маршруту, до 20 с на активные передачи, grace 30 с |
+| Прогрев | Первая копия проверена и Ready | Дополнительно контроллер читает и проверяет плейлист через Kubernetes Service до перехода в HOT |
+| Метрика HPA | Кандидат — запросы сегментов/с на Ready-реплику | `archive_segment_rps` на Service = суммарная скорость GET-сегментов через шлюз; делитель на реплики выполняет HPA `AverageValue` |
+| Прямой эфир | Не входил | Отдельный медиатракт MediaMTX + LL-HLS, пробы WebRTC, приём RTMP/SRT (в отчётах FR-25) |
+| Архивация эфира | Не входила | Автоматическая регистрация коротких и длинных записей (в отчётах UC-13, FR-27) |
+| Pin/unpin | FR-24, опционально | Не реализован |
+
+Исходные параметры, совпавшие с v1.0: playback lease 60 с, warming timeout 120 с, 3 попытки прогрева с backoff 5 и 10 с, stale метрик 60 с, max videos заменён на 12 при сохранении лимита активных 3.
+
+См. [результаты экспериментов](Experiment-Results) и [эксплуатацию и API](Operations-and-API).
