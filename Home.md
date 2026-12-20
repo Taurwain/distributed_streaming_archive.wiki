@@ -18,7 +18,7 @@ Wiki содержит исходную спецификацию требован
 | [Эксплуатация и API](Operations-and-API) | Запуск стенда, переменные окружения, эндпоинты, метрики и ограничения |
 | [Публикации](Research-Plan) | Исходные источники и правила подготовки обзора |
 
-## Фактическое состояние на 18 декабря 2026 года
+## Результаты первого этапа реализации проекта
 
 - **Реализовано:** Go-сервис `control` (API, шлюз, lifecycle-контроллер, UI), PostgreSQL 15 с миграциями, поды выдачи с копированием и проверкой SHA-256, нативный HPA 1–3 через Prometheus и prometheus-adapter, режимы `static`/`dynamic`, состояния `COLD`, `WARMING`, `HOT`, `COOLING`, `ERROR`, повторные попытки и операторский retry, восстановление после рестарта, каталог до 12 карточек (3 фикстуры и 9 записей `replay-...`, одновременно активны не более 3).
 - **Дополнительно реализовано:** прямой эфир на MediaMTX (RTMP и SRT на входе, LL-HLS в браузере, отдельная проба WebRTC/WHEP), автоматическая архивация публикации в HLS VOD с регистрацией в каталоге, 10-минутная запись и воспроизведение с перемоткой.
@@ -28,3 +28,7 @@ Wiki содержит исходную спецификацию требован
 - **Материалы:** [отчёты](https://github.com/Taurwain/distributed_streaming_archive/tree/main/reports), [презентация](https://github.com/Taurwain/distributed_streaming_archive/blob/main/presentation/archive.pptx), [шпаргалка защиты](https://github.com/Taurwain/distributed_streaming_archive/blob/main/presentation/defence.md).
 
 Исходная спецификация v1.0 датирована 30 октября 2026 года. Страницы сохраняют требования v1.0 и дополнены разделами «Фактическое состояние» по данным репозитория и отчётов на 18 декабря 2026 года.
+
+## Ссылка на доску с задачами
+
+https://distributed-streaming-archive.atlassian.net/issues/?jql=project+%3D+EFIR+ORDER+BY+key+ASC
